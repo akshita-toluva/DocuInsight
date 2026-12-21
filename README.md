@@ -22,19 +22,50 @@
 ## How it works
 
 Documents are split into 800-character chunks (page numbers kept), embedded locally with all-MiniLM-L6-v2, and stored in PostgreSQL + pgvector. 
-For each question, the most relevant chunks of the user's file are sent to the LLM, which must cite them or say the answer isn't in the document.
-Every vector search filters on both `fileId` and `userId`, so users can only ever retrieve their own documents.
+For each question, the user's file is searched two ways — by **meaning** (pgvector) and by **exact words** (PostgreSQL full-text) — and the two ranked lists are merged ([Hybrid search](#hybrid-search)). The best chunks go to the LLM, which must cite them or say the answer isn't in the document.
+Both searches filter on `fileId` and `userId`, so users can only ever retrieve their own documents.
+
+## Hybrid search
+
+Vector search finds what a chunk is *about*, but it is weak on exact values: a DOI, an ID like `INV-2024-0042` or a number such as `299` carries little meaning for an embedding model. Full-text search finds exact words but misses paraphrases. DocuInsight runs both and merges them.
+
+1. **Vector branch** — top 20 chunks by cosine similarity (pgvector, HNSW).
+2. **Keyword branch** — top 20 chunks matching the question's words, using a stored `tsvector` column (`'simple'` config) with a GIN index, ranked by PostgreSQL's `ts_rank_cd`. *`ts_rank_cd` scores word frequency and proximity — it is **not** BM25.*
+3. **Reciprocal Rank Fusion** — each chunk scores `Σ 1 / (60 + rank)` over the branches that found it; the top 8 go to the LLM.
+
+Two details that came from testing:
+- **Common words are dropped** from the keyword query: a word in more than 30% of a file's chunks (e.g. "image" in an image-classification paper, found in 73% of chunks) made almost every chunk a "found by both" hit and pushed the real answer out. Words containing digits are always kept.
+- **Security:** the `fileId` + `userId` filter is applied inside **both** branches. A Testcontainers test (real pgvector database) proves a user can never retrieve another user's chunks — and was checked by removing the filter, which makes it fail.
+
+Switch with `RETRIEVAL_MODE=vector|hybrid` (default `vector`).
 
 ## Quality — measured, not assumed
 
-A 30-question evaluation (facts, multi-part, paraphrases, questions not in the document, summaries) on a 12-page research paper:
+A 38-question evaluation on one 12-page research paper: facts, multi-part, paraphrases, questions **not** in the document, summaries, and 8 questions targeting exact values (DOIs, an arXiv ID, page numbers, class codes). Same script, same day, only `RETRIEVAL_MODE` changed:
 
-| Version | Correct | Made-up answers |
+| | Vector | Hybrid |
 |---|---|---|
-| Retrieval v1 | 17 / 30 | 0 |
-| Tuned | **20 / 30** | **0** |
+| Correct | 23 / 38 | **34 / 38** |
+| Exact-value questions | 3 / 8 | **7 / 8** |
+| Answer exists but refused | 14 | **2** |
+| Correct source page cited | 17 / 32 | **30 / 32** |
+| Made-up answers | 0 | **0** |
+| Must-refuse questions refused | 6 / 6 | **6 / 6** |
 
-Every question whose answer is not in the document was refused.
+No question that passed with vector search failed with hybrid. Still failing: summary questions (retrieval sends 8 chunks, a summary needs the whole document), one paraphrase with no shared words ("Which network performed **worst**?"), and two answers marked wrong by the keyword scorer or an ambiguous question.
+
+*Limits of this test:* one document, 38 questions, one run each; answers are scored by keyword matching. It shows the mechanism works and catches regressions — it is not a general accuracy figure.
+
+## Engineering decisions
+
+| Decision | Why | Trade-off |
+|---|---|---|
+| **RRF** to merge vector + keyword results | Uses only ranks, so cosine scores (0–1) and `ts_rank_cd` scores (unbounded) never need to be put on the same scale; no weights to tune | A chunk found by both lists always beats one found by only one — which is why common words had to be filtered |
+| **No cross-encoder reranker** | A reranker model would need several hundred MB more RAM; the backend already runs at ~430–470 MiB on a 512 MB server | Ranking is a bit less precise than with a reranker |
+| **`'simple'` text-search config** (not `'english'`) | No stemming and no stop-word removal, so IDs, codes and numbers stay exact (`INV-2024-0042`, `B7`) | No stemming: "image" ≠ "images" — handled by also searching the singular/plural form of letter-only words |
+| **Drop words in > 30% of a file's chunks** | Common words can't tell chunks apart but flood the keyword list (measured: "image" in 73% of chunks hid the answer) | A question made only of common words falls back to vector-only behaviour |
+| **Filter `fileId` + `userId` in both branches** | Each branch is a separate query; filtering only one would leak other users' text through the other | Tested with Testcontainers, including a deliberate-failure check |
+| **Generated `tsvector` column + GIN index, created at startup** | Always in sync with `content` without code changes; `IF NOT EXISTS` makes it safe on every restart and on Neon | No migration tool (Flyway) — acceptable for one additive change |
 
 ## Tech stack
 
@@ -84,6 +115,7 @@ Every question whose answer is not in the document was refused.
 | `CORS_ALLOWED_ORIGINS` | no | `http://localhost:5173` |
 | `EMBEDDING_MODEL_DIR` | no | local model folder |
 | `REPORTS_PER_DAY` / `QUESTIONS_PER_DAY` | no | `5` / `30` |
+| `RETRIEVAL_MODE` | no | `vector` (`hybrid` = vector + full-text) |
 | `PORT` | no | `8080` |
 
 Secrets have no defaults: the app refuses to start if one is missing.
@@ -107,7 +139,7 @@ Full, interactive list: `/swagger-ui.html`.
 - **Cold start:** the free backend sleeps after 15 minutes; waking takes ~1–2 minutes on 0.1 CPU.
 - **LLM quota:** one shared free Groq key ≈ 8K tokens/minute — roughly one report per minute across all users. Vision is limited to 5 text-poor pages per file; failed image calls are skipped, not fatal.
 - **Uploads** are stored on the container disk (not persistent on the free tier); extracted text lives in the database.
-- **Ranking:** pure vector search can still miss exact numbers in dense documents.
+- **Ranking:** hybrid search fixes most exact-value misses, but summary questions and paraphrases that share no words with the document can still be refused.
 - **Reports** on very large documents use the first 30,000 characters.
 
 ## Scaling roadmap
@@ -115,7 +147,7 @@ Full, interactive list: `/swagger-ui.html`.
 1. **Queue AI work** — reports and ingestion as background jobs (status `PENDING` → UI polls), so provider limits become waiting time instead of errors.
 2. **Global daily budget** next to per-user limits; **plans** (free / paid) mapped to quotas — the paid tier pays for a paid LLM tier on the same org key.
 3. **Object storage** (S3 / R2) for uploads → stateless servers → several instances behind a load balancer (JWT is already stateless).
-4. **Hybrid search** (PostgreSQL full-text + vector) and reports built from retrieved chunks instead of the first 30k characters.
+4. **Reports built from retrieved chunks** instead of the first 30k characters, and **pre-computed section summaries** for summary questions.
 5. **Load testing** (k6) and monitoring to find the next bottleneck.
 
 ## Project structure
