@@ -2,6 +2,8 @@ package com.docuinsight.docuinsight.service;
 
 import com.docuinsight.docuinsight.model.SourcePassage;
 import com.docuinsight.docuinsight.model.UploadedFile;
+import com.docuinsight.docuinsight.search.HybridSearchRepository;
+import org.springframework.beans.factory.annotation.Value;
 import com.docuinsight.docuinsight.service.ChunkingService.TextChunk;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -9,7 +11,6 @@ import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.SearchRequest;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.stereotype.Service;
-
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -44,15 +45,22 @@ public class RetrievalService {
     private final EmbeddingIngestionService ingestionService;
     private final ChunkingService chunkingService;
     private final LLMService llmService;
+    private final HybridSearchRepository hybridSearch;
+    private final String retrievalMode;   // "vector" (old) or "hybrid" (vector + full-text, RRF)
 
     public RetrievalService(VectorStore vectorStore,
                             EmbeddingIngestionService ingestionService,
                             ChunkingService chunkingService,
-                            LLMService llmService) {
+                            LLMService llmService,
+                            HybridSearchRepository hybridSearch,
+                            @Value("${app.retrieval.mode:vector}") String retrievalMode) {
         this.vectorStore = vectorStore;
         this.ingestionService = ingestionService;
         this.chunkingService = chunkingService;
         this.llmService = llmService;
+        this.hybridSearch = hybridSearch;
+        this.retrievalMode = retrievalMode;
+        log.info("Retrieval mode: {}", retrievalMode);
     }
 
     public RetrievalResult retrieve(UploadedFile file, Long userId, String question) {
@@ -102,16 +110,26 @@ public class RetrievalService {
         // SECURITY: always both. Without userId, one user could read another's chunks.
         String filter = "fileId == " + file.getId() + " && userId == " + userId;
 
-        // 2. One vector search per query
+        // 2. One search per query: vector-only, or hybrid (vector + full-text, fused with RRF)
+        boolean hybrid = "hybrid".equalsIgnoreCase(retrievalMode);
         List<List<Document>> perQuery = new ArrayList<>();
         for (String q : queries) {
-            List<Document> hits = vectorStore.similaritySearch(SearchRequest.builder()
-                    .query(q)
-                    .topK(TOP_K)
-                    .similarityThreshold(MIN_SIMILARITY)
-                    .filterExpression(filter)
-                    .build());
-            log.info("File ID={} query '{}': {} chunks", file.getId(), q, hits.size());
+            List<Document> hits;
+            if (hybrid) {
+                // SECURITY: HybridSearchRepository filters fileId + userId in BOTH branches
+                hits = hybridSearch.search(file.getId(), userId, q, TOP_K, TOP_K, MIN_SIMILARITY);
+                long byKeyword = hits.stream().filter(d -> d.getMetadata().get("kwRank") != null).count();
+                log.info("File ID={} hybrid query '{}': {} chunks ({} found by keyword search)",
+                        file.getId(), q, hits.size(), byKeyword);
+            } else {
+                hits = vectorStore.similaritySearch(SearchRequest.builder()
+                        .query(q)
+                        .topK(TOP_K)
+                        .similarityThreshold(MIN_SIMILARITY)
+                        .filterExpression(filter)
+                        .build());
+                log.info("File ID={} query '{}': {} chunks", file.getId(), q, hits.size());
+            }
             perQuery.add(hits);
         }
 
