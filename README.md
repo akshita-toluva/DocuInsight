@@ -37,11 +37,11 @@ Two details that came from testing:
 - **Common words are dropped** from the keyword query: a word in more than 30% of a file's chunks (e.g. "image" in an image-classification paper, found in 73% of chunks) made almost every chunk a "found by both" hit and pushed the real answer out. Words containing digits are always kept.
 - **Security:** the `fileId` + `userId` filter is applied inside **both** branches. A Testcontainers test (real pgvector database) proves a user can never retrieve another user's chunks — and was checked by removing the filter, which makes it fail.
 
-Switch with `RETRIEVAL_MODE=vector|hybrid` (default `vector`).
+Switch with `RETRIEVAL_MODE=vector|hybrid` (default `hybrid`).
 
 ## Quality — measured, not assumed
 
-A 38-question evaluation on one 12-page research paper: facts, multi-part, paraphrases, questions **not** in the document, summaries, and 8 questions targeting exact values (DOIs, an arXiv ID, page numbers, class codes). Same script, same day, only `RETRIEVAL_MODE` changed:
+A 38-question evaluation on one 12-page research paper: facts, multi-part, paraphrases, questions **not** in the document, summaries, and 8 questions targeting exact values (DOIs, an arXiv ID, page numbers, class codes). Both runs used the same 38 questions sent to the Q&A API on the same day; only `RETRIEVAL_MODE` changed:
 
 | | Vector | Hybrid |
 |---|---|---|
@@ -115,7 +115,7 @@ No question that passed with vector search failed with hybrid. Still failing: su
 | `CORS_ALLOWED_ORIGINS` | no | `http://localhost:5173` |
 | `EMBEDDING_MODEL_DIR` | no | local model folder |
 | `REPORTS_PER_DAY` / `QUESTIONS_PER_DAY` | no | `5` / `30` |
-| `RETRIEVAL_MODE` | no | `vector` (`hybrid` = vector + full-text) |
+| `RETRIEVAL_MODE` | no | `hybrid` (`vector` = meaning-only search) |
 | `PORT` | no | `8080` |
 
 Secrets have no defaults: the app refuses to start if one is missing.
